@@ -7,7 +7,7 @@
 (global-set-key (kbd "C-c h")
                 (lambda (n)
                   (interactive "p")
-                  (call-process "geo-load" nil 0 nil (format "h%02d.obj" n))))n
+                  (call-process "geo-load" nil 0 nil (format "h%02d.obj" n))))
 (global-set-key (kbd "C-c s")
                 (lambda (n)
                   (interactive "p")

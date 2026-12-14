@@ -461,7 +461,6 @@ double tomiParabolaDistance(const Vec3 &p, const SimpleDomain::Parabola &edge) {
   Vec3 tm = edge[2] - edge[0];
   Vec3 nm(-tm[1], tm[0], 0); nm.normalize();
   auto pm = edge[0] / 4 + edge[1] / 2 + edge[2] / 4 + nm;
-  C = C * (1.0 / C.eval(pm[0], pm[1]));
 
   // Compute important quantities
   auto vl = edge[0], vr = edge[2];
@@ -469,6 +468,9 @@ double tomiParabolaDistance(const Vec3 &p, const SimpleDomain::Parabola &edge) {
   Vec3 nl(-tl[1], tl[0], 0); nl.normalize();
   Vec3 nr(-tr[1], tr[0], 0); nr.normalize();
   Vec3 b = vr - vl, bn(-b[1], b[0], 0); bn.normalize();
+
+  auto pl = edge[0] + nl, pr = edge[2] + nr;
+  C = C * (3.0 / (C.eval(pl[0], pl[1]) + C.eval(pm[0], pm[1]) + C.eval(pr[0], pr[1])));
 
   // Lower region
   if (bn.dot(edge[1] - vl) * bn.dot(p - vl) < 0 && // "below" the parabola base

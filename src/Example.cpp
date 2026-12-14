@@ -28,6 +28,7 @@ namespace libcdgbs {
     SurfGBS::InputParams params = params_;
     auto config = toml::parse(filename);
     params.target_length = toml::find<double>(config, "triangle_edge_length");
+    params.restrict_params = false;
     gbs = SurfGBS();
     gbs.config = config;
     gbs.debug_outputs = true;

@@ -251,6 +251,28 @@ Vec3 evalEdgeCurve(const EdgeCurve &c, double u) {
   return p[0] * (1 - u) * (1 - u) + p[1] * 2 * (1 - u) * u + p[2] * u * u;
 }
 
+double edgeLength(const EdgeCurve &curve) {
+  if (std::holds_alternative<Segment>(curve)) {
+    const auto &p = std::get<Segment>(curve);
+    return (p[1] - p[0]).norm();
+  }
+  const auto &p = std::get<Parabola>(curve);
+  Vec3 A = p[0] - p[1] * 2 + p[2], D = p[1] - p[0];
+  auto a = A.dot(A), b = A.dot(D) * 2, c = D.dot(D);
+  if (std::abs(a) < 1e-8)
+    return 2 * std::sqrt(c);
+
+  double disc = 4 * a * c - b * b;
+  auto F = [&](double t) {
+    double q = a * t * t + b * t + c;
+    double s = std::sqrt(q);
+    return (2 * a * t + b) * s / (4 * a)
+      + disc / (8 * a * std::sqrt(a))
+      * std::log(2 * std::sqrt(a) * s + 2 * a * t + b);
+  };
+  return 2 * (F(1) - F(0));
+}
+
 void writeDomain(const std::vector<EdgeCurve> &boundaries,
                  const std::vector<SimpleDomain::Circle> &holes,
                  std::string filename) {
@@ -731,6 +753,7 @@ void SimpleDomain::computeParameters(const Vec3 &p, const std::vector<HWidth> &h
                                      std::vector<std::vector<double>> &s,
                                      std::vector<std::vector<double>> &h) const {
   auto use_euc = toml::find<bool>(config, "euclidean_distances");
+  auto pullback = toml::find<double>(config, "pullback");
   size_t n = num_sides[0];
 
   // Compute Euclidean distances
@@ -751,6 +774,9 @@ void SimpleDomain::computeParameters(const Vec3 &p, const std::vector<HWidth> &h
         computeEuclideanDistances(p, b, holes, d1, false);
       else
         computeTomiDistances(p, b, holes, d1);
+      auto L = (edgeLength(b.back()) + edgeLength(b[1])) / 2;
+      for (size_t k = 3; k < d1.size() - 2; ++k)
+        d1[k] /= 1 + pullback * d1[0] / L;
       h[0].push_back(computeH_1side(0, b.size(), d1));
     }
   computeInteriorH_holes(d, num_sides, h);

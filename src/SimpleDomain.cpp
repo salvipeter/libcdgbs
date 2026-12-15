@@ -403,7 +403,8 @@ double eucParabolaDistance(const Vec3 &p, const SimpleDomain::Parabola &edge, bo
   return (p - evalEdgeCurve(edge, std::clamp(t, 0.0, 1.0))).norm();
 }
 
-double computeCapDistance(const Vec3 &p, const ImplicitConic &C, const Vec3 &v, const Vec3 &n) {
+double computeCapDistance(const Vec3 &p, const std::function<double(double,double)> &C,
+                          const Vec3 &v, const Vec3 &n) {
   // static auto w = [](double t) { return 3 * t * t - 2 * t * t * t; };
   static auto w = [](double t) {
     return 6 * std::pow(t, 5) - 15 * std::pow(t, 4) + 10 * std::pow(t, 3);
@@ -412,8 +413,8 @@ double computeCapDistance(const Vec3 &p, const ImplicitConic &C, const Vec3 &v, 
   auto r = (p - v).norm();
   Vec3 p_r = v + n * r;
   auto phi = std::acos(std::clamp(n.dot((p - v) / r), -1.0, 1.0));
-  auto d_r = std::abs(C.eval(p_r[0], p_r[1]));
-  auto d_alg = std::abs(C.eval(p[0], p[1]));
+  auto d_r = std::abs(C(p_r[0], p_r[1]));
+  auto d_alg = std::abs(C(p[0], p[1]));
   auto wt = w(phi / (M_PI / 2));
   auto d = d_alg * (1 - wt) + d_r * wt * (1 - wt) + r * wt * wt;
   return d;
@@ -452,16 +453,160 @@ double computeConnectingDistance(const Vec3 &p,
   return d;
 }
 
+namespace bezier_parabola {
+
+  inline double cross2D(const Eigen::Vector2d& a, const Eigen::Vector2d& b) {
+    return a.x() * b.y() - a.y() * b.x();
+  }
+
+  // Solves a * t^2 + b * t + c = 0 for real roots.
+  inline std::vector<double> solveQuadratic(double a, double b, double c, double eps = 1e-12) {
+    std::vector<double> roots;
+    if (std::abs(a) <= eps) {
+      if (std::abs(b) > eps) {
+        roots.push_back(-c / b);
+      }
+      return roots;
+    }
+    double disc = b * b - 4.0 * a * c;
+    if (disc < -eps) {
+      return roots;
+    }
+    if (disc < 0.0) {
+      disc = 0.0;
+    }
+    double sqrt_disc = std::sqrt(disc);
+    roots.push_back((-b - sqrt_disc) / (2.0 * a));
+    if (sqrt_disc > eps) {
+      roots.push_back((-b + sqrt_disc) / (2.0 * a));
+    }
+    return roots;
+  }
+
+  inline Eigen::Vector2d computeFocus(const Eigen::Vector2d& p0,
+                                      const Eigen::Vector2d& p1,
+                                      const Eigen::Vector2d& p2) {
+    Eigen::Vector2d d0 = p0 - p1;
+    Eigen::Vector2d d2 = p2 - p1;
+    Eigen::Vector2d w = p0 - 2.0 * p1 + p2;
+    double denom = w.squaredNorm();
+    return p1 + (d2.squaredNorm() * d0 + d0.squaredNorm() * d2) / denom;
+  }
+
+  // Finds parameter t where segment [segStart, segEnd] intersects B(t) = c0 + c1*t + c2*t^2.
+  inline std::optional<double> intersectSegmentWithParabola(const Eigen::Vector2d& c0,
+                                                            const Eigen::Vector2d& c1,
+                                                            const Eigen::Vector2d& c2,
+                                                            const Eigen::Vector2d& segStart,
+                                                            const Eigen::Vector2d& segEnd) {
+    Eigen::Vector2d dir = segEnd - segStart;
+    double dir_len_sq = dir.squaredNorm();
+    if (dir_len_sq <= 1e-24) {
+      return std::nullopt;
+    }
+
+    // (c0 - segStart + c1*t + c2*t^2) x dir = 0
+    double qa = cross2D(c2, dir);
+    double qb = cross2D(c1, dir);
+    double qc = cross2D(c0 - segStart, dir);
+
+    auto roots = solveQuadratic(qa, qb, qc);
+
+    double best_t = 0.0;
+    double best_score = std::numeric_limits<double>::infinity();
+    bool found = false;
+
+    for (double t : roots) {
+      Eigen::Vector2d pt = c0 + c1 * t + c2 * (t * t);
+      double s = (pt - segStart).dot(dir) / dir_len_sq;
+      if (s >= -1e-7 && s <= 1.0 + 1e-7) {
+        // Prefer t inside [0, 1] if two roots happen to lie on the segment.
+        double outside_t = (t < 0.0) ? -t : (t > 1.0 ? t - 1.0 : 0.0);
+        double score = outside_t * 1e6 + std::abs(s - 0.5);
+        if (!found || score < best_score) {
+          found = true;
+          best_score = score;
+          best_t = t;
+        }
+      }
+    }
+
+    return found ? std::optional<double>(best_t) : std::nullopt;
+  }
+
+  inline Eigen::Vector2d osculatingCenter(const Eigen::Vector2d& c0,
+                                          const Eigen::Vector2d& c1,
+                                          const Eigen::Vector2d& c2,
+                                          double t) {
+    Eigen::Vector2d pos = c0 + c1 * t + c2 * (t * t);
+    Eigen::Vector2d vel = c1 + 2.0 * c2 * t;
+    Eigen::Vector2d acc = 2.0 * c2;
+
+    double cross_va = cross2D(vel, acc);
+    if (std::abs(cross_va) <= 1e-18) {
+      return pos;
+    }
+
+    Eigen::Vector2d normal_dir(-vel.y(), vel.x());
+    return pos + (vel.squaredNorm() / cross_va) * normal_dir;
+  }
+
+  // Computes distance from q to the closest intersection of segment [center, q]
+  // with the quadratic Bezier parabola (assuming z == 0 for p and q).
+  inline double distanceFromQToClosestIntersection(const std::array<Eigen::Vector3d, 3>& p,
+                                                   const Eigen::Vector3d& q) {
+    Eigen::Vector2d p0 = p[0].head<2>();
+    Eigen::Vector2d p1 = p[1].head<2>();
+    Eigen::Vector2d p2 = p[2].head<2>();
+    Eigen::Vector2d q2 = q.head<2>();
+
+    Eigen::Vector2d focus = computeFocus(p0, p1, p2);
+
+    // Power-basis coefficients: B(t) = c0 + c1*t + c2*t^2
+    Eigen::Vector2d c0 = p0;
+    Eigen::Vector2d c1 = 2.0 * (p1 - p0);
+    Eigen::Vector2d c2 = p0 - 2.0 * p1 + p2;
+
+    auto t0_opt = intersectSegmentWithParabola(c0, c1, c2, focus, q2);
+    if (!t0_opt.has_value()) {
+      std::cerr << "radial distance - no focal intersection" << std::endl;
+      return std::numeric_limits<double>::quiet_NaN();
+    }
+
+    Eigen::Vector2d osc_center = osculatingCenter(c0, c1, c2, *t0_opt);
+
+    // Intersect segment [osc_center, q2] with the parabola
+    Eigen::Vector2d dir = q2 - osc_center;
+    double dir_len_sq = dir.squaredNorm();
+    if (dir_len_sq <= 1e-24) {
+      std::cerr << "radial distance - no osculating circle intersection" << std::endl;
+      return std::numeric_limits<double>::quiet_NaN();
+    }
+
+    auto roots = solveQuadratic(cross2D(c2, dir),
+                                cross2D(c1, dir),
+                                cross2D(c0 - osc_center, dir));
+
+    double min_dist = std::numeric_limits<double>::infinity();
+    for (double t : roots) {
+      Eigen::Vector2d pt = c0 + c1 * t + c2 * (t * t);
+      double s = (pt - osc_center).dot(dir) / dir_len_sq;
+      if (s >= -1e-7 && s <= 1.0 + 1e-7) {
+        min_dist = std::min(min_dist, (q2 - pt).norm());
+      }
+    }
+
+    if (!std::isfinite(min_dist)) {
+      std::cerr << "radial distance - no finite root" << std::endl;
+      return std::numeric_limits<double>::quiet_NaN();
+    }
+    return min_dist;
+  }
+
+} // namespace bezier_parabola
 
 [[maybe_unused]]
 double tomiParabolaDistance(const Vec3 &p, const SimpleDomain::Parabola &edge) {
-  auto C = implicitize(edge);
-
-  // Scale the algebraic distance so that the point 1 unit from the center gives 1
-  Vec3 tm = edge[2] - edge[0];
-  Vec3 nm(-tm[1], tm[0], 0); nm.normalize();
-  auto pm = edge[0] / 4 + edge[1] / 2 + edge[2] / 4 + nm;
-
   // Compute important quantities
   auto vl = edge[0], vr = edge[2];
   auto tl = edge[1] - edge[0], tr = edge[2] - edge[1];
@@ -469,8 +614,20 @@ double tomiParabolaDistance(const Vec3 &p, const SimpleDomain::Parabola &edge) {
   Vec3 nr(-tr[1], tr[0], 0); nr.normalize();
   Vec3 b = vr - vl, bn(-b[1], b[0], 0); bn.normalize();
 
+#if 1
+  auto C = implicitize(edge);
+  // Scale the algebraic distance so that the point 1 unit from the center gives 1
+  Vec3 tm = edge[2] - edge[0];
+  Vec3 nm(-tm[1], tm[0], 0); nm.normalize();
+  auto pm = edge[0] / 4 + edge[1] / 2 + edge[2] / 4 + nm;
   auto pl = edge[0] + nl, pr = edge[2] + nr;
   C = C * (3.0 / (C.eval(pl[0], pl[1]) + C.eval(pm[0], pm[1]) + C.eval(pr[0], pr[1])));
+  auto F = [&](double x, double y) { return C.eval(x, y); };
+#else
+  auto F = [&](double x, double y) {
+    return bezier_parabola::distanceFromQToClosestIntersection(edge, {x, y, 0});
+  };
+#endif
 
   // Lower region
   if (bn.dot(edge[1] - vl) * bn.dot(p - vl) < 0 && // "below" the parabola base
@@ -479,14 +636,14 @@ double tomiParabolaDistance(const Vec3 &p, const SimpleDomain::Parabola &edge) {
 
   // Left line
   if (tl.dot(p - vl) < 0 && nl.dot(p - vl) >= 0)
-    return computeCapDistance(p, C, vl, nl);
+    return computeCapDistance(p, F, vl, nl);
 
   // Right line
   if (tr.dot(p - vr) > 0 && nr.dot(p - vr) >= 0)
-    return computeCapDistance(p, C, vr, nr);
+    return computeCapDistance(p, F, vr, nr);
 
   // Inside normal region
-  return std::abs(C.eval(p[0], p[1]));
+  return std::abs(F(p[0], p[1]));
 }
 
 [[maybe_unused]]

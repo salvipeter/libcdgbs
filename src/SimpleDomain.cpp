@@ -606,7 +606,7 @@ namespace bezier_parabola {
 } // namespace bezier_parabola
 
 [[maybe_unused]]
-double tomiParabolaDistance(const Vec3 &p, const SimpleDomain::Parabola &edge) {
+double tomiParabolaDistance(const Vec3 &p, const SimpleDomain::Parabola &edge, bool radial) {
   // Compute important quantities
   auto vl = edge[0], vr = edge[2];
   auto tl = edge[1] - edge[0], tr = edge[2] - edge[1];
@@ -614,20 +614,21 @@ double tomiParabolaDistance(const Vec3 &p, const SimpleDomain::Parabola &edge) {
   Vec3 nr(-tr[1], tr[0], 0); nr.normalize();
   Vec3 b = vr - vl, bn(-b[1], b[0], 0); bn.normalize();
 
-#if 1
-  auto C = implicitize(edge);
-  // Scale the algebraic distance so that the point 1 unit from the center gives 1
-  Vec3 tm = edge[2] - edge[0];
-  Vec3 nm(-tm[1], tm[0], 0); nm.normalize();
-  auto pm = edge[0] / 4 + edge[1] / 2 + edge[2] / 4 + nm;
-  auto pl = edge[0] + nl, pr = edge[2] + nr;
-  C = C * (3.0 / (C.eval(pl[0], pl[1]) + C.eval(pm[0], pm[1]) + C.eval(pr[0], pr[1])));
-  auto F = [&](double x, double y) { return C.eval(x, y); };
-#else
-  auto F = [&](double x, double y) {
-    return bezier_parabola::distanceFromQToClosestIntersection(edge, {x, y, 0});
-  };
-#endif
+  std::function<double(double,double)> F;
+  if (radial)
+    F = [&](double x, double y) {
+      return bezier_parabola::distanceFromQToClosestIntersection(edge, {x, y, 0});
+    };
+  else {
+    auto C = implicitize(edge);
+    // Scale the algebraic distance so that the point 1 unit from the center gives 1
+    Vec3 tm = edge[2] - edge[0];
+    Vec3 nm(-tm[1], tm[0], 0); nm.normalize();
+    auto pm = edge[0] / 4 + edge[1] / 2 + edge[2] / 4 + nm;
+    auto pl = edge[0] + nl, pr = edge[2] + nr;
+    C = C * (3.0 / (C.eval(pl[0], pl[1]) + C.eval(pm[0], pm[1]) + C.eval(pr[0], pr[1])));
+    F = [=](double x, double y) { return C.eval(x, y); };
+  }
 
   // Lower region
   if (bn.dot(edge[1] - vl) * bn.dot(p - vl) < 0 && // "below" the parabola base
@@ -669,13 +670,13 @@ void computeEuclideanDistances(const Vec3 &p,
 void computeTomiDistances(const Vec3 &p,
                           const std::vector<EdgeCurve> &boundaries,
                           const std::vector<SimpleDomain::Circle> &circles,
-                          std::vector<double> &d) {
+                          std::vector<double> &d, bool radial) {
   size_t n = boundaries.size();
   for (size_t i = 0; i < n; ++i) {
     if (std::holds_alternative<Segment>(boundaries[i]))
       d.push_back(eucLineDistance(p, std::get<Segment>(boundaries[i]), false));
     else
-      d.push_back(tomiParabolaDistance(p, std::get<Parabola>(boundaries[i])));
+      d.push_back(tomiParabolaDistance(p, std::get<Parabola>(boundaries[i]), radial));
   }
   for (size_t loop = 1; loop < circles.size(); ++loop) {
     const auto &c = circles[loop];
@@ -911,17 +912,29 @@ void reparameterizeH(const std::vector<SimpleDomain::HWidth> &h_width,
 void SimpleDomain::computeParameters(const Vec3 &p, const std::vector<HWidth> &h_width,
                                      std::vector<std::vector<double>> &s,
                                      std::vector<std::vector<double>> &h) const {
-  auto use_euc = toml::find<bool>(config, "euclidean_distances");
+  auto dist_str = toml::find<std::string>(config, "distance");
+  enum class DistType { NONE, EUCLIDEAN, ALGEBRAIC, RADIAL } dist = DistType::NONE;
+  if (dist_str == "euc")
+    dist = DistType::EUCLIDEAN;
+  else if (dist_str == "alg")
+    dist = DistType::ALGEBRAIC;
+  else if (dist_str == "rad")
+    dist = DistType::RADIAL;
+  if (dist == DistType::NONE) {
+    std::cerr << "Invalid distance type! Possible values: euc, alg, rad" << std::endl;
+    return;
+  }
+
   auto pullback = toml::find<double>(config, "pullback");
   size_t n = num_sides[0];
 
   // Compute Euclidean distances
   auto num_loops = num_sides.size();
   std::vector<double> d;
-  if (use_euc)
+  if (dist == DistType::EUCLIDEAN)
     computeEuclideanDistances(p, boundaries, holes, d, false);
   else
-    computeTomiDistances(p, boundaries, holes, d);
+    computeTomiDistances(p, boundaries, holes, d, dist == DistType::RADIAL);
 
   for (size_t i = 0; i < n; ++i)
     if (h_width[i][0] == 1 && h_width[i][1] == 1)
@@ -929,10 +942,10 @@ void SimpleDomain::computeParameters(const Vec3 &p, const std::vector<HWidth> &h
     else {
       auto b = divideBoundaries(boundaries, i, h_width[i][0], h_width[i][1]);
       std::vector<double> d1;
-      if (use_euc)
+      if (dist == DistType::EUCLIDEAN)
         computeEuclideanDistances(p, b, holes, d1, false);
       else
-        computeTomiDistances(p, b, holes, d1);
+        computeTomiDistances(p, b, holes, d1, dist == DistType::RADIAL);
       auto L = (edgeLength(b.back()) + edgeLength(b[1])) / 2;
       for (size_t k = 3; k < d1.size() - 2; ++k)
         d1[k] /= 1 + pullback * d1[0] / L;
